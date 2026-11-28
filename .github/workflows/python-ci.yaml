@@ -57,8 +57,8 @@ on:
       mypy_args:
         required: false
         type: string
-        default: '.'
-        description: 'Paths/arguments for mypy; configuration belongs in pyproject.toml.'
+        default: ''
+        description: 'Paths/arguments for mypy. Empty runs plain `mypy` when [tool.mypy] sets `files`, else `mypy .`.'
       pytest:
         required: false
         type: boolean
@@ -113,6 +113,9 @@ jobs:
       UV_PYTHON_PREFERENCE: managed
       UV_NO_PROGRESS: '1'
       PYTHONDONTWRITEBYTECODE: '1'
+      # Self-hosted runner pods may not allow writes under $HOME/.cache;
+      # platformdirs (pip-audit, mypy plugins) follows XDG_CACHE_HOME.
+      XDG_CACHE_HOME: ${{ github.workspace }}/../.xdg-cache
       UV_INDEX_PRIVATE_USERNAME: ${{ inputs.extra_index_secret && secrets.UV_INDEX_PRIVATE_USERNAME || '' }}
       UV_INDEX_PRIVATE_PASSWORD: ${{ inputs.extra_index_secret && secrets.UV_INDEX_PRIVATE_PASSWORD || '' }}
     steps:
@@ -173,6 +176,7 @@ jobs:
           ARGS: ${{ inputs.mypy_args }}
         run: |
           set -euo pipefail
+          if [ -z "$ARGS" ] && ! grep -Eq '^[[:space:]]*files[[:space:]]*=' pyproject.toml; then ARGS=.; fi
           # shellcheck disable=SC2086
           uv run --no-sync mypy $ARGS
 

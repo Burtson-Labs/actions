@@ -51,6 +51,8 @@ ALLOWED = {
     "Zlib", "CC0-1.0", "CC-BY-4.0", "BlueOak-1.0.0", "Unicode-3.0",
     "Unicode-DFS-2016", "Python-2.0", "PSF-2.0", "Unlicense", "BSL-1.0",
     "WTFPL", "MS-PL", "PostgreSQL", "CDLA-Permissive-2.0", "X11",
+    # Permissive (Pillow: MIT-CMU; regex: CNRI-Python; HPND family).
+    "MIT-CMU", "CNRI-Python", "HPND",
     # File-level copyleft: allowed when shipped unmodified.
     "MPL-2.0",
 }
