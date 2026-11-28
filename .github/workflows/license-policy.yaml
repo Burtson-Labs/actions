@@ -32,6 +32,11 @@ on:
         type: boolean
         default: false
         description: 'Install a Rust toolchain for `cargo metadata` (Rust repositories).'
+      nuget_source:
+        required: false
+        type: string
+        default: ''
+        description: 'NuGet.config source to authenticate with the GHCR_USERNAME / GHCR_PAT secrets before the restore (e.g. burtson-github). Pass secrets: inherit.'
       ecosystems:
         required: false
         type: string
@@ -46,6 +51,11 @@ jobs:
     name: Dependency licenses
     runs-on: ${{ fromJSON(inputs.runs_on) }}
     timeout-minutes: 20
+    env:
+      # ARC runner pods are non-root and cannot write to /usr/share/dotnet.
+      DOTNET_INSTALL_DIR: ${{ github.workspace }}/.dotnet
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -68,11 +78,21 @@ jobs:
         with:
           dotnet-version: ${{ inputs.dotnet_version }}
 
+      - name: Authenticate the private NuGet feed
+        if: inputs.dotnet_version != '' && inputs.nuget_source != ''
+        env:
+          FEED_USER: ${{ secrets.GHCR_USERNAME }}
+          FEED_PAT: ${{ secrets.GHCR_PAT }}
+          SOURCE: ${{ inputs.nuget_source }}
+        run: dotnet nuget update source "$SOURCE" --username "$FEED_USER" --password "$FEED_PAT" --store-password-in-clear-text
+
       - name: dotnet restore
         if: inputs.dotnet_version != ''
         shell: bash
         run: |
           set -euo pipefail
+          echo "$DOTNET_INSTALL_DIR" >> "$GITHUB_PATH"
+          export PATH="$DOTNET_INSTALL_DIR:$PATH"
           shopt -s globstar nullglob
           roots=(*.sln *.slnx)
           if [ ${#roots[@]} -eq 0 ]; then roots=(**/*.csproj); fi
@@ -85,4 +105,10 @@ jobs:
           toolchain: stable
 
       - name: Check licenses
-        run: python3 -I .license-policy/scripts/license-policy.py . --ecosystems "${{ inputs.ecosystems }}"
+        env:
+          ECOSYSTEMS: ${{ inputs.ecosystems }}
+        run: python3 -I .license-policy/scripts/license-policy.py . --ecosystems "$ECOSYSTEMS"
+
+      - name: Strip feed credentials from the workspace
+        if: always() && inputs.nuget_source != ''
+        run: git checkout -- NuGet.config nuget.config 2>/dev/null || true
