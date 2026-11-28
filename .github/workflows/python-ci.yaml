@@ -116,17 +116,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Checkout the license policy script
-        if: inputs.licenses
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: Burtson-Labs/actions
-          ref: main
-          path: .license-policy
-          sparse-checkout: scripts/license-policy.py
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-
       - name: System packages
         if: inputs.system_packages != ''
         env:
@@ -202,6 +191,17 @@ jobs:
           # --disable-pip + hashes: audit exactly the locked set, install nothing.
           uvx --from 'pip-audit==2.9.0' pip-audit --disable-pip --require-hashes \
             -r "$req" --progress-spinner off "${ignore[@]}"
+
+      - name: Checkout the license policy script
+        if: inputs.licenses
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Burtson-Labs/actions
+          ref: main
+          path: .license-policy
+          sparse-checkout: scripts/license-policy.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
 
       - name: License policy (runtime dependencies)
         if: inputs.licenses
