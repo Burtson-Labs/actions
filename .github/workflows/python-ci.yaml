@@ -87,6 +87,16 @@ on:
         type: boolean
         default: true
         description: 'Check runtime dependency licenses (.github/license-exceptions.json holds reviewed decisions).'
+      runtime_groups:
+        required: false
+        type: string
+        default: ''
+        description: 'Space-separated dependency groups that ship in the image (e.g. gpu); pip-audit and the license policy include them. Installing them on the runner can be large.'
+      license_exceptions:
+        required: false
+        type: string
+        default: ''
+        description: 'Exceptions file, relative to the repository root. Default: <working_directory>/license-exceptions.json if present, else .github/license-exceptions.json.'
       extra_index_secret:
         required: false
         type: boolean
@@ -196,10 +206,13 @@ jobs:
         if: inputs.audit
         env:
           IGNORE: ${{ inputs.audit_ignore }}
+          GROUPS_IN: ${{ inputs.runtime_groups }}
         run: |
           set -euo pipefail
           req="$RUNNER_TEMP/runtime-requirements.txt"
-          uv export --locked --no-dev --no-emit-project --format requirements-txt -o "$req" >/dev/null
+          groups=()
+          for g in $GROUPS_IN; do groups+=(--group "$g"); done
+          uv export --locked --no-dev "${groups[@]}" --no-emit-project --format requirements-txt -o "$req" >/dev/null
           ignore=()
           for id in $IGNORE; do ignore+=(--ignore-vuln "$id"); done
           # --disable-pip + hashes: audit exactly the locked set, install nothing.
@@ -219,9 +232,17 @@ jobs:
 
       - name: License policy (runtime dependencies)
         if: inputs.licenses
+        env:
+          GROUPS_IN: ${{ inputs.runtime_groups }}
+          EXCEPTIONS: ${{ inputs.license_exceptions }}
         run: |
           set -euo pipefail
           env_dir="$RUNNER_TEMP/runtime-venv"
-          UV_PROJECT_ENVIRONMENT="$env_dir" uv sync --locked --no-dev --no-install-project
+          groups=()
+          for g in $GROUPS_IN; do groups+=(--group "$g"); done
+          UV_PROJECT_ENVIRONMENT="$env_dir" uv sync --locked --no-dev "${groups[@]}" --no-install-project
+          if [ -n "$EXCEPTIONS" ]; then exc="$GITHUB_WORKSPACE/$EXCEPTIONS"
+          elif [ -f license-exceptions.json ]; then exc="$PWD/license-exceptions.json"
+          else exc="$GITHUB_WORKSPACE/.github/license-exceptions.json"; fi
           "$env_dir/bin/python" -I "$GITHUB_WORKSPACE/.license-policy/scripts/license-policy.py" "$GITHUB_WORKSPACE" \
-            --ecosystems python --python "$env_dir/bin/python"
+            --ecosystems python --python "$env_dir/bin/python" --exceptions "$exc"
