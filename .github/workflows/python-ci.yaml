@@ -199,7 +199,7 @@ jobs:
           ignore=()
           for id in $IGNORE; do ignore+=(--ignore-vuln "$id"); done
           # --disable-pip + hashes: audit exactly the locked set, install nothing.
-          uvx --from 'pip-audit==2.9.0' pip-audit --disable-pip --require-hashes \
+          uvx --from 'pip-audit==2.9.0' pip-audit --disable-pip --require-hashes --cache-dir "$RUNNER_TEMP/pip-audit" \
             -r "$req" --progress-spinner off "${ignore[@]}"
 
       - name: Checkout the license policy script
