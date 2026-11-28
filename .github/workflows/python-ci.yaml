@@ -123,9 +123,6 @@ jobs:
       UV_PYTHON_PREFERENCE: managed
       UV_NO_PROGRESS: '1'
       PYTHONDONTWRITEBYTECODE: '1'
-      # Self-hosted runner pods may not allow writes under $HOME/.cache;
-      # platformdirs (pip-audit, mypy plugins) follows XDG_CACHE_HOME.
-      XDG_CACHE_HOME: ${{ github.workspace }}/../.xdg-cache
       UV_INDEX_PRIVATE_USERNAME: ${{ inputs.extra_index_secret && secrets.UV_INDEX_PRIVATE_USERNAME || '' }}
       UV_INDEX_PRIVATE_PASSWORD: ${{ inputs.extra_index_secret && secrets.UV_INDEX_PRIVATE_PASSWORD || '' }}
     steps:
@@ -216,7 +213,7 @@ jobs:
           ignore=()
           for id in $IGNORE; do ignore+=(--ignore-vuln "$id"); done
           # --disable-pip + hashes: audit exactly the locked set, install nothing.
-          uvx --from 'pip-audit==2.9.0' pip-audit --disable-pip --require-hashes --cache-dir "$RUNNER_TEMP/pip-audit" \
+          uvx --from 'pip-audit==2.9.0' pip-audit --disable-pip --require-hashes \
             -r "$req" --progress-spinner off "${ignore[@]}"
 
       - name: Checkout the license policy script
