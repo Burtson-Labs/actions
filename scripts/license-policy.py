@@ -34,8 +34,17 @@ Exceptions file (default .github/license-exceptions.json in the repo):
      "other@2.0.0": {"license": null, "reason": "pending decision"}}
 
 `license` is what to treat the package as; null records a known violation
-awaiting a decision (warned on every run, never fails). An exception that
-matches nothing fails, so the file stays short.
+awaiting a decision (warned on every run, never fails). A disallowed license
+that was reviewed and accepted for a stated use is recorded with its real
+license and the decision, and passes:
+
+     "lib@1.0.0": {"license": "LGPL-3.0", "decision": "approved",
+                   "approvedBy": "Name", "date": "2026-11-28",
+                   "scope": "which app, how it is used", "reason": "why"}
+
+`approvedBy` and `date` are required for an approval to count. An exception
+that matches nothing fails, so the file stays short; pinning an approval to
+a version means an upgrade is reviewed again.
 
 Exit status: 1 on any violation or stale exception, else 0.
 """
@@ -357,7 +366,7 @@ def main(argv):
 
     sources = [("dotnet", dotnet_packages), ("npm", npm_packages), ("cargo", cargo_packages),
                ("python", lambda r: python_packages(r, python))]
-    used, errors, warnings, counts = set(), [], [], {}
+    used, errors, warnings, approved, counts = set(), [], [], [], {}
     for eco, fn in sources:
         if eco not in ecos:
             continue
@@ -371,6 +380,11 @@ def main(argv):
                 if exc.get("license") is None:
                     warnings.append(f"{eco} {key}: decision pending ({exc.get('reason', '')})")
                     continue
+                if exc.get("decision") == "approved" and exc.get("approvedBy") and exc.get("date"):
+                    approved.append(
+                        f"{eco} {key}: {exc['license']}, approved by {exc['approvedBy']} on {exc['date']}"
+                        f" (scope: {exc.get('scope') or 'not stated'})")
+                    continue
                 lic, why = exc["license"], None
             if lic is None:
                 warnings.append(f"{eco} {key}: {why} [{where}]")
@@ -383,6 +397,8 @@ def main(argv):
             else:
                 warnings.append(f"{eco} {key}: unrecognised license {lic!r} [{where}]")
     stale = sorted(set(exceptions) - used)
+    for a in approved:
+        print(f"Approved exception: {a}")
     for w in warnings:
         print(f"::warning title=License not verified::{w}")
     for e in errors:
@@ -390,7 +406,7 @@ def main(argv):
     for s in stale:
         print(f"::error title=Stale license exception::{s} is in {exc_file.name} but not a dependency; remove it")
     summary = ", ".join(f"{n} {e}" for e, n in counts.items()) or "no dependencies found"
-    print(f"License policy: {summary}; {len(errors)} disallowed, {len(warnings)} unverified, {len(stale)} stale exception(s).")
+    print(f"License policy: {summary}; {len(errors)} disallowed, {len(warnings)} unverified, {len(approved)} approved exception(s), {len(stale)} stale exception(s).")
     return 1 if errors or stale else 0
 
 
