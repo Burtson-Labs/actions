@@ -45,6 +45,11 @@ on:
         type: string
         default: ''
         description: 'apt packages the tests need (e.g. ffmpeg libsndfile1).'
+      sync_args:
+        required: false
+        type: string
+        default: '--all-groups'
+        description: 'Arguments for `uv sync --locked` (e.g. "--group dev --group ci" to skip a GPU-only group in CI).'
       mypy:
         required: false
         type: boolean
@@ -149,7 +154,12 @@ jobs:
           fi
 
       - name: uv sync --locked
-        run: uv sync --locked --all-groups
+        env:
+          ARGS: ${{ inputs.sync_args }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086
+          uv sync --locked $ARGS
 
       - name: ruff check
         run: uv run --no-sync ruff check --output-format=github .

@@ -61,6 +61,11 @@ on:
         type: string
         default: '--all-targets'
         description: 'Target selection for clippy.'
+      pre_build:
+        required: false
+        type: string
+        default: ''
+        description: 'Shell command run in the working directory before clippy, test and the MSRV check (e.g. building a frontend a build script embeds). Runs under bash on every OS.'
       linux_packages:
         required: false
         type: string
@@ -198,6 +203,11 @@ jobs:
             ${{ inputs.working_directory }}/target
           key: rust-lint-${{ runner.os }}-${{ runner.arch }}-${{ needs.plan.outputs.toolchain }}-${{ hashFiles(format('{0}/Cargo.lock', inputs.working_directory)) }}
           restore-keys: rust-lint-${{ runner.os }}-${{ runner.arch }}-${{ needs.plan.outputs.toolchain }}-
+      - name: Pre-build
+        if: inputs.pre_build != ''
+        env:
+          PRE_BUILD: ${{ inputs.pre_build }}
+        run: bash -euo pipefail -c "$PRE_BUILD"
       - name: Formatting
         run: cargo fmt --all --check
       - name: Clippy
@@ -256,6 +266,11 @@ jobs:
             ${{ inputs.working_directory }}/target
           key: rust-test-${{ runner.os }}-${{ runner.arch }}-${{ needs.plan.outputs.toolchain }}-${{ hashFiles(format('{0}/Cargo.lock', inputs.working_directory)) }}
           restore-keys: rust-test-${{ runner.os }}-${{ runner.arch }}-${{ needs.plan.outputs.toolchain }}-
+      - name: Pre-build
+        if: inputs.pre_build != ''
+        env:
+          PRE_BUILD: ${{ inputs.pre_build }}
+        run: bash -euo pipefail -c "$PRE_BUILD"
       - name: Clippy (this OS)
         if: inputs.clippy_all_os && runner.os != 'Linux'
         env:
@@ -307,6 +322,11 @@ jobs:
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable branch @ 2026-09-03
         with:
           toolchain: ${{ needs.plan.outputs.msrv }}
+      - name: Pre-build
+        if: inputs.pre_build != ''
+        env:
+          PRE_BUILD: ${{ inputs.pre_build }}
+        run: bash -euo pipefail -c "$PRE_BUILD"
       - name: cargo check on the MSRV
         env:
           MSRV: ${{ needs.plan.outputs.msrv }}
