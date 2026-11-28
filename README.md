@@ -12,6 +12,7 @@ Reusable GitHub Actions workflows for Burtson-Labs repos.
 | `build-push-npmjs-package.yaml` | Publish an npm package to npmjs.org. |
 | `build-push-pnpmjs-package.yaml` | Publish a pnpm-managed package to npmjs.org. |
 | `build-push-ng-lib.yaml` | Build and publish an Angular library. |
+| `license-policy.yaml` | Fail on a disallowed dependency license (GPL, LGPL, AGPL, SSPL, BUSL, Elastic, Commons Clause, Six Labors Split, commercial such as ImageSharp 3.2+) across .NET, npm and Rust. Rules in `scripts/license-policy.py`; per-repo decisions in `.github/license-exceptions.json`. |
 | `package-push-deploy-helm-chart.yaml` | Package, push, and `helm upgrade --install --atomic` a chart (one deploy per release at a time, never older over newer). |
 
 ## Self-hosted runner opt-in (`runs_on` input)

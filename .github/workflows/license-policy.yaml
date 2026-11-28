@@ -1,0 +1,88 @@
+name: License policy
+
+# Fails when a shipped dependency carries a disallowed license: GPL, LGPL,
+# AGPL, SSPL, BUSL, Elastic, Commons Clause, the Six Labors Split License or
+# another commercial license (Six Labors ImageSharp 3.2 and later). Covers
+# .NET (obj/project.assets.json after a restore), npm (package-lock.json) and
+# Rust (cargo metadata), whichever the calling repository has.
+# scripts/license-policy.py has the rules; per-repository decisions go in
+# .github/license-exceptions.json.
+#
+#   license:
+#     uses: Burtson-Labs/actions/.github/workflows/license-policy.yaml@main
+#     with:
+#       runs_on: '"burtson-labs-runners"'
+#       dotnet_version: '10.0.x'   # only for .NET repositories
+
+on:
+  workflow_call:
+    inputs:
+      runs_on:
+        required: false
+        type: string
+        default: '"ubuntu-latest"'
+        description: 'JSON-encoded runs-on value, as in the other workflows here.'
+      dotnet_version:
+        required: false
+        type: string
+        default: ''
+        description: 'Set for a .NET repository: the SDK to restore with (e.g. 10.0.x). Empty skips the restore.'
+      rust:
+        required: false
+        type: boolean
+        default: false
+        description: 'Install a Rust toolchain for `cargo metadata` (Rust repositories).'
+      ecosystems:
+        required: false
+        type: string
+        default: 'dotnet,npm,cargo'
+        description: 'Comma-separated subset of dotnet,npm,cargo to check.'
+
+permissions:
+  contents: read
+
+jobs:
+  license-policy:
+    name: Dependency licenses
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout the policy script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Burtson-Labs/actions
+          ref: main
+          path: .license-policy
+          sparse-checkout: scripts/license-policy.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Setup .NET
+        if: inputs.dotnet_version != ''
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: ${{ inputs.dotnet_version }}
+
+      - name: dotnet restore
+        if: inputs.dotnet_version != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s globstar nullglob
+          roots=(*.sln *.slnx)
+          if [ ${#roots[@]} -eq 0 ]; then roots=(**/*.csproj); fi
+          for r in "${roots[@]}"; do dotnet restore "$r"; done
+
+      - name: Setup Rust (stable)
+        if: inputs.rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable branch @ 2026-09-03
+        with:
+          toolchain: stable
+
+      - name: Check licenses
+        run: python3 -I .license-policy/scripts/license-policy.py . --ecosystems "${{ inputs.ecosystems }}"
