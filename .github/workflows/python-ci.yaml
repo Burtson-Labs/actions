@@ -1,0 +1,213 @@
+name: Python CI
+
+# The Burtson Labs Python gate (github.com/Burtson-Labs/python-standards) for
+# one uv project (pyproject.toml + uv.lock):
+#
+#   uv sync --locked          the lock file matches pyproject.toml
+#   ruff check / ruff format  lint and formatting
+#   mypy                      type check (strict settings live in pyproject.toml)
+#   pytest                    tests, with coverage and an optional floor
+#   pip-audit                 known vulnerabilities in the runtime dependencies
+#   license policy            runtime dependencies against the shared license
+#                             rules (scripts/license-policy.py)
+#
+# The Python version comes from .python-version in the working directory
+# (or `python_version`). ruff, mypy, pytest and pytest-cov come from the
+# project's dev dependency group, so the versions are locked like any other.
+#
+#   python:
+#     uses: Burtson-Labs/actions/.github/workflows/python-ci.yaml@main
+#     with:
+#       working_directory: services/acme-worker
+#       runs_on: '"ubuntu-latest"'
+#       system_packages: ffmpeg libsndfile1
+
+on:
+  workflow_call:
+    inputs:
+      working_directory:
+        required: false
+        type: string
+        default: '.'
+        description: 'Directory holding pyproject.toml and uv.lock, relative to the repository root.'
+      runs_on:
+        required: false
+        type: string
+        default: '"ubuntu-latest"'
+        description: 'JSON-encoded runs-on value, as in the other workflows here.'
+      python_version:
+        required: false
+        type: string
+        default: ''
+        description: 'Overrides .python-version (e.g. 3.12).'
+      system_packages:
+        required: false
+        type: string
+        default: ''
+        description: 'apt packages the tests need (e.g. ffmpeg libsndfile1).'
+      mypy:
+        required: false
+        type: boolean
+        default: true
+      mypy_args:
+        required: false
+        type: string
+        default: '.'
+        description: 'Paths/arguments for mypy; configuration belongs in pyproject.toml.'
+      pytest:
+        required: false
+        type: boolean
+        default: true
+      pytest_args:
+        required: false
+        type: string
+        default: ''
+      coverage_fail_under:
+        required: false
+        type: string
+        default: ''
+        description: 'Minimum total coverage percentage. Empty reports coverage without a floor.'
+      audit:
+        required: false
+        type: boolean
+        default: true
+        description: 'pip-audit over the locked runtime dependencies.'
+      audit_ignore:
+        required: false
+        type: string
+        default: ''
+        description: 'Space-separated vulnerability ids to ignore (each needs a reason in the caller workflow).'
+      licenses:
+        required: false
+        type: boolean
+        default: true
+        description: 'Check runtime dependency licenses (.github/license-exceptions.json holds reviewed decisions).'
+      extra_index_secret:
+        required: false
+        type: boolean
+        default: false
+        description: 'Expose secrets.UV_INDEX_PRIVATE_USERNAME/PASSWORD for a private index named "private" in pyproject.toml.'
+      timeout_minutes:
+        required: false
+        type: number
+        default: 30
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: lint, types, tests, audit
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+    env:
+      UV_PYTHON_PREFERENCE: managed
+      UV_NO_PROGRESS: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+      UV_INDEX_PRIVATE_USERNAME: ${{ inputs.extra_index_secret && secrets.UV_INDEX_PRIVATE_USERNAME || '' }}
+      UV_INDEX_PRIVATE_PASSWORD: ${{ inputs.extra_index_secret && secrets.UV_INDEX_PRIVATE_PASSWORD || '' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout the license policy script
+        if: inputs.licenses
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Burtson-Labs/actions
+          ref: main
+          path: .license-policy
+          sparse-checkout: scripts/license-policy.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: System packages
+        if: inputs.system_packages != ''
+        env:
+          PKGS: ${{ inputs.system_packages }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          # shellcheck disable=SC2086
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $PKGS
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: '0.13.10'
+          enable-cache: true
+          cache-dependency-glob: '${{ inputs.working_directory }}/uv.lock'
+
+      - name: Python
+        env:
+          PY: ${{ inputs.python_version }}
+        run: |
+          set -euo pipefail
+          [ -f pyproject.toml ] || { echo "::error::no pyproject.toml in $PWD"; exit 1; }
+          [ -f uv.lock ] || { echo "::error::uv.lock is not committed; run uv lock"; exit 1; }
+          if [ -n "$PY" ]; then
+            echo "UV_PYTHON=$PY" >> "$GITHUB_ENV"
+            uv python install "$PY"
+          else
+            [ -f .python-version ] || { echo "::error::no .python-version; pin the interpreter"; exit 1; }
+            uv python install
+          fi
+
+      - name: uv sync --locked
+        run: uv sync --locked --all-groups
+
+      - name: ruff check
+        run: uv run --no-sync ruff check --output-format=github .
+
+      - name: ruff format --check
+        run: uv run --no-sync ruff format --check .
+
+      - name: mypy
+        if: inputs.mypy
+        env:
+          ARGS: ${{ inputs.mypy_args }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086
+          uv run --no-sync mypy $ARGS
+
+      - name: pytest
+        if: inputs.pytest
+        env:
+          ARGS: ${{ inputs.pytest_args }}
+          FLOOR: ${{ inputs.coverage_fail_under }}
+        run: |
+          set -euo pipefail
+          floor=()
+          [ -z "$FLOOR" ] || floor=(--cov-fail-under "$FLOOR")
+          # shellcheck disable=SC2086
+          uv run --no-sync pytest --cov --cov-report=term-missing "${floor[@]}" $ARGS
+
+      - name: pip-audit (runtime dependencies)
+        if: inputs.audit
+        env:
+          IGNORE: ${{ inputs.audit_ignore }}
+        run: |
+          set -euo pipefail
+          req="$RUNNER_TEMP/runtime-requirements.txt"
+          uv export --locked --no-dev --no-emit-project --format requirements-txt -o "$req" >/dev/null
+          ignore=()
+          for id in $IGNORE; do ignore+=(--ignore-vuln "$id"); done
+          # --disable-pip + hashes: audit exactly the locked set, install nothing.
+          uvx --from 'pip-audit==2.9.0' pip-audit --disable-pip --require-hashes \
+            -r "$req" --progress-spinner off "${ignore[@]}"
+
+      - name: License policy (runtime dependencies)
+        if: inputs.licenses
+        run: |
+          set -euo pipefail
+          env_dir="$RUNNER_TEMP/runtime-venv"
+          UV_PROJECT_ENVIRONMENT="$env_dir" uv sync --locked --no-dev --no-install-project
+          "$env_dir/bin/python" -I "$GITHUB_WORKSPACE/.license-policy/scripts/license-policy.py" "$GITHUB_WORKSPACE" \
+            --ecosystems python --python "$env_dir/bin/python"

@@ -14,6 +14,8 @@ Reusable GitHub Actions workflows for Burtson-Labs repos.
 | `build-push-ng-lib.yaml` | Build and publish an Angular library. |
 | `license-policy.yaml` | Fail on a disallowed dependency license (GPL, LGPL, AGPL, SSPL, BUSL, Elastic, Commons Clause, Six Labors Split, commercial such as ImageSharp 3.2+) across .NET, npm and Rust. Rules in `scripts/license-policy.py`; per-repo decisions in `.github/license-exceptions.json`. |
 | `package-push-deploy-helm-chart.yaml` | Package, push, and `helm upgrade --install --atomic` a chart (one deploy per release at a time, never older over newer). |
+| `rust-ci.yaml` | Rust gate: fmt, clippy `-D warnings`, `cargo test --locked` on Linux/macOS/Windows, MSRV, cargo-deny, cargo-audit. Conventions in [rust-standards](https://github.com/Burtson-Labs/rust-standards). |
+| `python-ci.yaml` | Python gate: `uv sync --locked`, ruff, mypy, pytest + coverage, pip-audit, license policy (runtime deps). Conventions in [python-standards](https://github.com/Burtson-Labs/python-standards). |
 
 ## Self-hosted runner opt-in (`runs_on` input)
 

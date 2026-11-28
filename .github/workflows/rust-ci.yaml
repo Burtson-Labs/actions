@@ -1,0 +1,380 @@
+name: Rust CI
+
+# The Burtson Labs Rust gate (github.com/Burtson-Labs/rust-standards) for one
+# crate or workspace:
+#
+#   lint      cargo fmt --check, cargo clippy --locked -D warnings (Linux)
+#   test      cargo test --locked on every runner in `test_runners`
+#   msrv      cargo check --locked on the crate's `rust-version`
+#   deny      cargo-deny: advisories, licenses, bans, sources
+#   audit     cargo-audit over Cargo.lock (RustSec vulnerabilities)
+#
+# The toolchain comes from rust-toolchain.toml (searched from the working
+# directory up to the repository root); without one, stable. Linux jobs
+# install a C toolchain (build-essential, pkg-config) when `cc` is missing:
+# build scripts for libc, ring and proc-macro2 need it, and minimal runner
+# images do not ship one.
+#
+#   rust:
+#     uses: Burtson-Labs/actions/.github/workflows/rust-ci.yaml@main
+#     with:
+#       working_directory: crates/my-tool
+#       runs_on: '"ubuntu-latest"'
+#       test_runners: '["ubuntu-latest", "macos-latest", "windows-latest"]'
+#       deny_config: crates/deny.toml
+
+on:
+  workflow_call:
+    inputs:
+      working_directory:
+        required: false
+        type: string
+        default: '.'
+        description: 'Directory holding Cargo.toml (and Cargo.lock), relative to the repository root.'
+      runs_on:
+        required: false
+        type: string
+        default: '"ubuntu-latest"'
+        description: 'JSON-encoded runs-on value for the Linux jobs (lint, msrv, deny, audit), as in the other workflows here.'
+      test_runners:
+        required: false
+        type: string
+        default: '["ubuntu-latest", "macos-latest", "windows-latest"]'
+        description: 'JSON array of runs-on values for `cargo test`. Each entry may itself be a label array.'
+      cargo_args:
+        required: false
+        type: string
+        default: ''
+        description: 'Extra arguments for clippy, test and the MSRV check on every OS (e.g. --features foo).'
+      windows_cargo_args:
+        required: false
+        type: string
+        default: ''
+        description: 'Arguments added on Windows only (e.g. --no-default-features).'
+      clippy_all_os:
+        required: false
+        type: boolean
+        default: true
+        description: 'Also run clippy on every test runner, so cfg(windows) and cfg(target_os = "macos") code is linted.'
+      clippy_args:
+        required: false
+        type: string
+        default: '--all-targets'
+        description: 'Target selection for clippy.'
+      linux_packages:
+        required: false
+        type: string
+        default: ''
+        description: 'Extra apt packages for Linux jobs (e.g. libwebkit2gtk-4.1-dev libgtk-3-dev for Tauri).'
+      deny_config:
+        required: false
+        type: string
+        default: ''
+        description: 'cargo-deny config, relative to the repository root. Default: <working_directory>/deny.toml.'
+      deny_checks:
+        required: false
+        type: string
+        default: 'advisories licenses bans sources'
+        description: 'Space-separated cargo-deny checks to run.'
+      msrv:
+        required: false
+        type: boolean
+        default: true
+        description: 'Check the build on the `rust-version` from Cargo.toml (skipped when it is not set).'
+      deny:
+        required: false
+        type: boolean
+        default: true
+      audit:
+        required: false
+        type: boolean
+        default: true
+      timeout_minutes:
+        required: false
+        type: number
+        default: 45
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  RUST_BACKTRACE: short
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: 5
+    outputs:
+      toolchain: ${{ steps.plan.outputs.toolchain }}
+      msrv: ${{ steps.plan.outputs.msrv }}
+      deny_config: ${{ steps.plan.outputs.deny_config }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: plan
+        shell: bash
+        env:
+          WD: ${{ inputs.working_directory }}
+          DENY_CONFIG: ${{ inputs.deny_config }}
+        run: |
+          set -euo pipefail
+          [ -f "$WD/Cargo.toml" ] || { echo "::error::no Cargo.toml in $WD"; exit 1; }
+          [ -f "$WD/Cargo.lock" ] || { echo "::error::$WD/Cargo.lock is not committed; every build here runs --locked"; exit 1; }
+          # rust-toolchain.toml (or rust-toolchain) from the working directory up.
+          toolchain=stable
+          dir=$(cd "$WD" && pwd); root=$(pwd)
+          while :; do
+            for f in "$dir/rust-toolchain.toml" "$dir/rust-toolchain"; do
+              if [ -f "$f" ]; then
+                ch=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$f" | head -1)
+                [ -n "$ch" ] || ch=$(grep -v '^\[' "$f" | head -1 | tr -d '[:space:]')
+                toolchain=$ch
+                echo "Toolchain $toolchain from ${f#"$root"/}"
+                break 2
+              fi
+            done
+            [ "$dir" = "$root" ] && break
+            dir=$(dirname "$dir")
+          done
+          msrv=$(sed -n 's/^rust-version[[:space:]]*=[[:space:]]*"\([0-9.]*\)".*/\1/p' "$WD/Cargo.toml" | head -1)
+          deny_config=${DENY_CONFIG:-$WD/deny.toml}
+          {
+            echo "toolchain=$toolchain"
+            echo "msrv=$msrv"
+            echo "deny_config=$deny_config"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Rust CI: \`$WD\`"
+            echo
+            echo "- Toolchain: **$toolchain**"
+            echo "- rust-version (MSRV): **${msrv:-not set}**"
+            echo "- cargo-deny config: \`$deny_config\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  lint:
+    name: fmt + clippy
+    needs: plan
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: C toolchain and system packages
+        env:
+          EXTRA: ${{ inputs.linux_packages }}
+        run: |
+          set -euo pipefail
+          pkgs=""
+          command -v cc >/dev/null || pkgs="build-essential pkg-config"
+          pkgs="$pkgs $EXTRA"
+          if [ -n "${pkgs// /}" ]; then
+            sudo apt-get update -qq
+            # shellcheck disable=SC2086
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $pkgs
+          fi
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable branch @ 2026-09-03
+        with:
+          toolchain: ${{ needs.plan.outputs.toolchain }}
+          components: rustfmt, clippy
+      - name: Cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ${{ inputs.working_directory }}/target
+          key: rust-lint-${{ runner.os }}-${{ runner.arch }}-${{ needs.plan.outputs.toolchain }}-${{ hashFiles(format('{0}/Cargo.lock', inputs.working_directory)) }}
+          restore-keys: rust-lint-${{ runner.os }}-${{ runner.arch }}-${{ needs.plan.outputs.toolchain }}-
+      - name: Formatting
+        run: cargo fmt --all --check
+      - name: Clippy
+        env:
+          CLIPPY_ARGS: ${{ inputs.clippy_args }}
+          CARGO_ARGS: ${{ inputs.cargo_args }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086
+          cargo clippy --locked $CLIPPY_ARGS $CARGO_ARGS -- -D warnings
+
+  test:
+    name: test (${{ join(matrix.runner, ' ') }})
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(inputs.test_runners) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: C toolchain and system packages (Linux)
+        if: runner.os == 'Linux'
+        env:
+          EXTRA: ${{ inputs.linux_packages }}
+        run: |
+          set -euo pipefail
+          pkgs=""
+          command -v cc >/dev/null || pkgs="build-essential pkg-config"
+          pkgs="$pkgs $EXTRA"
+          if [ -n "${pkgs// /}" ]; then
+            sudo apt-get update -qq
+            # shellcheck disable=SC2086
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $pkgs
+          fi
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable branch @ 2026-09-03
+        with:
+          toolchain: ${{ needs.plan.outputs.toolchain }}
+          components: clippy
+      - name: Cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ${{ inputs.working_directory }}/target
+          key: rust-test-${{ runner.os }}-${{ runner.arch }}-${{ needs.plan.outputs.toolchain }}-${{ hashFiles(format('{0}/Cargo.lock', inputs.working_directory)) }}
+          restore-keys: rust-test-${{ runner.os }}-${{ runner.arch }}-${{ needs.plan.outputs.toolchain }}-
+      - name: Clippy (this OS)
+        if: inputs.clippy_all_os && runner.os != 'Linux'
+        env:
+          CLIPPY_ARGS: ${{ inputs.clippy_args }}
+          CARGO_ARGS: ${{ inputs.cargo_args }}
+          WINDOWS_ARGS: ${{ runner.os == 'Windows' && inputs.windows_cargo_args || '' }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086
+          cargo clippy --locked $CLIPPY_ARGS $CARGO_ARGS $WINDOWS_ARGS -- -D warnings
+      - name: cargo test
+        env:
+          CARGO_ARGS: ${{ inputs.cargo_args }}
+          WINDOWS_ARGS: ${{ runner.os == 'Windows' && inputs.windows_cargo_args || '' }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086
+          cargo test --locked $CARGO_ARGS $WINDOWS_ARGS
+
+  msrv:
+    name: MSRV (${{ needs.plan.outputs.msrv }})
+    needs: plan
+    if: inputs.msrv && needs.plan.outputs.msrv != ''
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.working_directory }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: C toolchain and system packages
+        env:
+          EXTRA: ${{ inputs.linux_packages }}
+        run: |
+          set -euo pipefail
+          pkgs=""
+          command -v cc >/dev/null || pkgs="build-essential pkg-config"
+          pkgs="$pkgs $EXTRA"
+          if [ -n "${pkgs// /}" ]; then
+            sudo apt-get update -qq
+            # shellcheck disable=SC2086
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $pkgs
+          fi
+      - name: Setup Rust (MSRV)
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable branch @ 2026-09-03
+        with:
+          toolchain: ${{ needs.plan.outputs.msrv }}
+      - name: cargo check on the MSRV
+        env:
+          MSRV: ${{ needs.plan.outputs.msrv }}
+          CARGO_ARGS: ${{ inputs.cargo_args }}
+        run: |
+          set -euo pipefail
+          # `+toolchain` overrides rust-toolchain.toml.
+          # shellcheck disable=SC2086
+          cargo "+$MSRV" check --locked --all-targets $CARGO_ARGS
+
+  deny:
+    name: cargo-deny
+    needs: plan
+    if: inputs.deny
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable branch @ 2026-09-03
+        with:
+          toolchain: ${{ needs.plan.outputs.toolchain }}
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-deny@0.22.2
+      - name: cargo deny check
+        shell: bash
+        env:
+          WD: ${{ inputs.working_directory }}
+          CONFIG: ${{ needs.plan.outputs.deny_config }}
+          CHECKS: ${{ inputs.deny_checks }}
+        run: |
+          set -euo pipefail
+          [ -f "$CONFIG" ] || { echo "::error::cargo-deny config $CONFIG not found (rust-standards has a template)"; exit 1; }
+          # shellcheck disable=SC2086
+          cargo deny --locked --manifest-path "$WD/Cargo.toml" --config "$CONFIG" check $CHECKS
+
+  audit:
+    name: cargo-audit
+    needs: plan
+    if: inputs.audit
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable branch @ 2026-09-03
+        with:
+          toolchain: stable
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-audit@0.23.0
+      - name: cargo audit
+        shell: bash
+        env:
+          WD: ${{ inputs.working_directory }}
+        # Fails on vulnerabilities. Reviewed exceptions go in
+        # <working_directory>/.cargo/audit.toml ([advisories] ignore), each
+        # mirrored in deny.toml with its reason.
+        run: |
+          set -euo pipefail
+          cd "$WD"
+          cargo audit --file Cargo.lock

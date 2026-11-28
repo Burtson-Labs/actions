@@ -3,6 +3,7 @@
 
     python3 license-policy.py [repo-dir] [--exceptions FILE] [--ecosystems dotnet,npm,cargo]
                               [--own Burtson.,@burtson-labs/]   first-party prefixes, skipped
+                              [--python PATH]                    interpreter for `python`
 
 Checks, in whatever the repository contains:
 
@@ -14,6 +15,11 @@ Checks, in whatever the repository contains:
           every package.json under it that is not marked dev in the lockfile.
   Rust    every package `cargo metadata` resolves for each Cargo.lock
           (normal and build dependencies; dev-dependencies are skipped).
+  Python  (only with --ecosystems python) every distribution installed in
+          the environment of --python, which should hold the runtime
+          dependencies only (`uv sync --locked --no-dev`): PEP 639
+          License-Expression, else the License field when it is an SPDX id,
+          else the "License ::" trove classifiers.
 
 A package fails when its license is denied (GPL, LGPL, AGPL, SSPL, BUSL,
 Elastic, Commons Clause, Six Labors Split, proprietary/commercial) or is on
@@ -269,6 +275,66 @@ def cargo_packages(repo):
             yield key, lic, None if lic else "license-file only", str(lock.relative_to(repo))
 
 
+# ---------------------------------------------------------------- Python
+# Trove classifier -> SPDX id. Unlisted classifiers are left to the License field.
+CLASSIFIERS = {
+    "MIT License": "MIT", "MIT No Attribution License (MIT-0)": "MIT-0",
+    "Apache Software License": "Apache-2.0", "BSD License": "BSD-3-Clause",
+    "ISC License (ISCL)": "ISC", "Python Software Foundation License": "PSF-2.0",
+    "Mozilla Public License 2.0 (MPL 2.0)": "MPL-2.0", "The Unlicense (Unlicense)": "Unlicense",
+    "zlib/libpng License": "Zlib", "Boost Software License 1.0 (BSL-1.0)": "BSL-1.0",
+    "CC0 1.0 Universal (CC0 1.0) Public Domain Dedication": "CC0-1.0",
+    "GNU General Public License (GPL)": "GPL", "GNU General Public License v2 (GPLv2)": "GPL-2.0",
+    "GNU General Public License v3 (GPLv3)": "GPL-3.0",
+    "GNU Lesser General Public License v2 (LGPLv2)": "LGPL-2.0",
+    "GNU Lesser General Public License v3 (LGPLv3)": "LGPL-3.0",
+    "GNU Library or Lesser General Public License (LGPL)": "LGPL",
+    "GNU Affero General Public License v3": "AGPL-3.0",
+    "Server Side Public License (SSPL)": "SSPL-1.0",
+}
+PY_DUMP = r'''
+import json, importlib.metadata as m
+out = []
+for d in m.distributions():
+    md = d.metadata
+    out.append({"name": md.get("Name"), "version": md.get("Version"),
+                "expr": md.get("License-Expression"), "license": md.get("License"),
+                "classifiers": [c for c in (md.get_all("Classifier") or []) if c.startswith("License ::")]})
+print(json.dumps(out))
+'''
+SPDX_ID = re.compile(r"^[A-Za-z0-9.+-]+( (AND|OR|WITH) [A-Za-z0-9.+-]+)*$")
+TOOLING = {"pip", "setuptools", "wheel", "uv"}
+
+
+def python_packages(repo, python):
+    if not python:
+        print("::warning title=No Python environment::pass --python <venv>/bin/python")
+        return
+    try:
+        raw = subprocess.run([python, "-I", "-c", PY_DUMP], check=True, capture_output=True, text=True).stdout
+    except (OSError, subprocess.CalledProcessError) as e:
+        print(f"::warning title=Python environment unreadable::{python}: {e}")
+        return
+    seen = set()
+    for d in json.loads(raw):
+        name = (d.get("name") or "").lower().replace("_", "-")
+        if not name or name in TOOLING:
+            continue
+        key = f"{name}@{d.get('version')}"
+        if key in seen:
+            continue
+        seen.add(key)
+        lic = d.get("expr")
+        if not lic and d.get("license") and SPDX_ID.match(d["license"].strip()):
+            lic = d["license"].strip()
+        if not lic and d.get("classifiers"):
+            ids = [CLASSIFIERS.get(c.split(" :: ")[-1]) for c in d["classifiers"]]
+            ids = [i for i in ids if i]
+            if ids:
+                lic = " OR ".join(sorted(set(ids)))
+        yield key, lic, None if lic else "no SPDX license metadata", python
+
+
 def main(argv):
     args = list(argv)
     exc_path = None
@@ -280,11 +346,15 @@ def main(argv):
         i = args.index("--own"); own = tuple(x for x in args[i + 1].split(",") if x); del args[i:i + 2]
     if "--ecosystems" in args:
         i = args.index("--ecosystems"); ecos = set(args[i + 1].split(",")); del args[i:i + 2]
+    python = None
+    if "--python" in args:
+        i = args.index("--python"); python = args[i + 1]; del args[i:i + 2]
     repo = Path(args[0] if args else ".").resolve()
     exc_file = Path(exc_path) if exc_path else repo / ".github" / "license-exceptions.json"
     exceptions = json.loads(exc_file.read_text("utf-8")) if exc_file.is_file() else {}
 
-    sources = [("dotnet", dotnet_packages), ("npm", npm_packages), ("cargo", cargo_packages)]
+    sources = [("dotnet", dotnet_packages), ("npm", npm_packages), ("cargo", cargo_packages),
+               ("python", lambda r: python_packages(r, python))]
     used, errors, warnings, counts = set(), [], [], {}
     for eco, fn in sources:
         if eco not in ecos:
