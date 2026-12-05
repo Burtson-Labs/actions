@@ -364,7 +364,7 @@ jobs:
             *) echo "Unsupported arch: $arch"; exit 1 ;;
           esac
           url="https://github.com/EmbarkStudios/cargo-deny/releases/download/${version}/cargo-deny-${version}-${target}.tar.gz"
-          curl -fsSL "$url" | tar -xz -C /usr/local/bin cargo-deny
+          curl -fsSL "$url" | tar -xz -C /usr/local/bin --strip-components=1
       - name: cargo deny check
         shell: bash
         env:
