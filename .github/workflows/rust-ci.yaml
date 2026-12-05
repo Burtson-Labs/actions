@@ -363,8 +363,11 @@ jobs:
             aarch64) target="aarch64-unknown-linux-musl" ;;
             *) echo "Unsupported arch: $arch"; exit 1 ;;
           esac
+          bin="$HOME/.cargo/bin"
+          mkdir -p "$bin"
           url="https://github.com/EmbarkStudios/cargo-deny/releases/download/${version}/cargo-deny-${version}-${target}.tar.gz"
-          curl -fsSL "$url" | tar -xz -C /usr/local/bin --strip-components=1
+          curl -fsSL "$url" | tar -xz -C "$bin" --strip-components=1
+          echo "$bin" >> "$GITHUB_PATH"
       - name: cargo deny check
         shell: bash
         env:
