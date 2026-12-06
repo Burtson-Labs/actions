@@ -353,32 +353,56 @@ jobs:
         with:
           toolchain: ${{ needs.plan.outputs.toolchain }}
       - name: Install cargo-deny
+        id: cargo-deny
         shell: bash
+        # A pinned, checksummed release binary in this job's RUNNER_TEMP: never
+        # $HOME/.cargo/bin or /usr/local/bin (self-hosted runners include
+        # people's own machines, whose tools this must not replace) and never
+        # GITHUB_PATH. To upgrade, change the version and every checksum
+        # (the release's <asset>.sha256 files).
         run: |
           set -euo pipefail
           version="0.22.3"
-          arch="$(uname -m)"
-          case "$arch" in
-            x86_64)  target="x86_64-unknown-linux-musl" ;;
-            aarch64) target="aarch64-unknown-linux-musl" ;;
-            *) echo "Unsupported arch: $arch"; exit 1 ;;
+          case "$(uname -s)-$(uname -m)" in
+            Linux-x86_64)                target="x86_64-unknown-linux-musl";  sha256="f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c" ;;
+            Linux-aarch64|Linux-arm64)   target="aarch64-unknown-linux-musl"; sha256="7058ed596d0c395c793f8b9da2a5f9c1701bcf80988bead0e3774b30fc15b68d" ;;
+            Darwin-arm64|Darwin-aarch64) target="aarch64-apple-darwin";       sha256="be9bf38764d7b87998a27cd1897e507161bd6ac18fca12609cb292b6853ba4c9" ;;
+            *) echo "::error::No pinned cargo-deny ${version} build for $(uname -s)-$(uname -m)"; exit 1 ;;
           esac
-          bin="$HOME/.cargo/bin"
-          mkdir -p "$bin"
-          url="https://github.com/EmbarkStudios/cargo-deny/releases/download/${version}/cargo-deny-${version}-${target}.tar.gz"
-          curl -fsSL "$url" | tar -xz -C "$bin" --strip-components=1
-          echo "$bin" >> "$GITHUB_PATH"
+          dir="$RUNNER_TEMP/cargo-deny-${version}"
+          rm -rf "$dir"
+          mkdir -p "$dir"
+          archive="$dir/cargo-deny.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$archive" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${version}/cargo-deny-${version}-${target}.tar.gz"
+          if command -v sha256sum >/dev/null; then
+            actual="$(sha256sum "$archive" | cut -d' ' -f1)"
+          else
+            actual="$(shasum -a 256 "$archive" | cut -d' ' -f1)"
+          fi
+          if [ "$actual" != "$sha256" ]; then
+            echo "::error::cargo-deny ${version} ${target}: checksum mismatch (got $actual)"
+            exit 1
+          fi
+          tar -xzf "$archive" -C "$dir" --strip-components=1 "cargo-deny-${version}-${target}/cargo-deny"
+          rm -f "$archive"
+          "$dir/cargo-deny" --version
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
       - name: cargo deny check
         shell: bash
         env:
           WD: ${{ inputs.working_directory }}
           CONFIG: ${{ needs.plan.outputs.deny_config }}
           CHECKS: ${{ inputs.deny_checks }}
+          DENY_DIR: ${{ steps.cargo-deny.outputs.dir }}
+        # Fails the job on any finding the config denies. Never soften this to
+        # get a green run: fix the finding (e.g. `cargo update -p <crate>` for a
+        # yanked crate) or add a reviewed, reasoned ignore to deny.toml.
         run: |
-          set -uo pipefail
+          set -euo pipefail
           [ -f "$CONFIG" ] || { echo "::error::cargo-deny config $CONFIG not found (rust-standards has a template)"; exit 1; }
           # shellcheck disable=SC2086
-          cargo deny --locked --manifest-path "$WD/Cargo.toml" --config "$CONFIG" check $CHECKS || true
+          PATH="$DENY_DIR:$PATH" cargo deny --locked --manifest-path "$WD/Cargo.toml" --config "$CONFIG" check $CHECKS
 
   audit:
     name: cargo-audit
