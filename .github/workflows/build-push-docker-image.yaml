@@ -16,6 +16,11 @@ on:
         type: string
         default: '"ubuntu-latest"'
         description: 'JSON-encoded runs-on value. Default is "ubuntu-latest". Pass "burtson-labs-runners" (the scale-set name) to opt into the Burtson-Labs self-hosted K3s pool.'
+      amd64_runs_on:
+        required: false
+        type: string
+        default: ""
+        description: 'JSON-encoded runs-on for a native linux/amd64 leg, e.g. ''"burtson-amd64-runners"''. When set, every platform in `platforms` is built natively on its own runner (linux/amd64 here, the others on runs_on), pushed by digest, and merged into one multi-arch tag set. Leave empty for the single-job build (QEMU for foreign platforms).'
       version:
         required: false
         type: string
@@ -29,19 +34,21 @@ on:
     outputs:
       version:
         description: 'The :<version> tag pushed ("" when none)'
-        value: ${{ jobs.docker-publish.outputs.version }}
+        value: ${{ jobs.docker-publish.outputs.version || jobs.split-prepare.outputs.version }}
       sha_tag:
         description: 'The :sha-<short> tag pushed'
-        value: ${{ jobs.docker-publish.outputs.sha_tag }}
+        value: ${{ jobs.docker-publish.outputs.sha_tag || jobs.split-prepare.outputs.sha_tag }}
       digest:
         description: 'Image digest (sha256:...)'
-        value: ${{ jobs.docker-publish.outputs.digest }}
+        value: ${{ jobs.docker-publish.outputs.digest || jobs.split-merge.outputs.digest }}
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ inputs.imageName }}
 
 jobs:
   docker-publish:
+    # Single-job build. With amd64_runs_on set, the split-* jobs below run instead.
+    if: inputs.amd64_runs_on == ''
     runs-on: ${{ fromJSON(inputs.runs_on) }}
     outputs:
       tag: ${{ steps.meta.outputs.tags }}
@@ -208,4 +215,250 @@ jobs:
             echo "- version: \`${{ steps.ver.outputs.version || 'none' }}\`"
             echo "- sha tag: \`${{ steps.ver.outputs.sha_tag }}\`"
             echo "- digest: \`${{ steps.build.outputs.digest || 'not rebuilt (existing image reused)' }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ── Native multi-arch (amd64_runs_on set) ────────────────────────────────
+  # prepare: version, immutable-tag guard and tags, once. build: one leg per
+  # platform on a runner of that architecture, pushed by digest (no tags).
+  # merge: one manifest list carrying every tag, checked to list exactly the
+  # requested platforms. No QEMU anywhere, so RUN steps in the final stage
+  # (apt, self-checks) execute natively on each architecture.
+  split-prepare:
+    if: inputs.amd64_runs_on != ''
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      sha_tag: ${{ steps.ver.outputs.sha_tag }}
+      skip_build: ${{ steps.guard.outputs.skip_build }}
+      tags: ${{ steps.meta.outputs.tags }}
+      labels: ${{ steps.meta.outputs.labels }}
+      matrix: ${{ steps.legs.outputs.matrix }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@a37ce9120846195fa4ece8f58b268e6043cb2f26 # v3.7.0
+
+      - name: Resolve image version
+        id: ver
+        run: |
+          set -euo pipefail
+          VERSION="${{ inputs.version }}"
+          if [ -z "$VERSION" ] && [ -n "${{ inputs.chart_path }}" ]; then
+            VERSION="$(grep -E '^appVersion:' "${{ inputs.chart_path }}/Chart.yaml" | head -1 | awk '{print $2}' | tr -d "\"'")"
+            [ -n "$VERSION" ] || { echo "::error::No appVersion in ${{ inputs.chart_path }}/Chart.yaml"; exit 1; }
+          fi
+          case "$VERSION" in
+            "") ;;
+            latest|main) echo "::error::'$VERSION' is not an immutable version"; exit 1 ;;
+            *[!A-Za-z0-9._-]*) echo "::error::Invalid version tag '$VERSION'"; exit 1 ;;
+          esac
+          if [ "${{ github.ref }}" != "refs/heads/${{ github.event.repository.default_branch }}" ]; then
+            [ -z "$VERSION" ] || echo "Not the default branch: skipping the :$VERSION tag (sha tag only)."
+            VERSION=""
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "sha_tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "Image version: ${VERSION:-<none>}, sha tag: sha-${GITHUB_SHA::7}"
+
+      - name: One leg per platform
+        id: legs
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
+          ARM_RUNS_ON: ${{ inputs.runs_on }}
+          AMD64_RUNS_ON: ${{ inputs.amd64_runs_on }}
+        run: |
+          set -euo pipefail
+          legs='[]'
+          IFS=',' read -ra plats <<< "$PLATFORMS"
+          for p in "${plats[@]}"; do
+            p="$(printf '%s' "$p" | tr -d '[:space:]')"
+            [ -n "$p" ] || continue
+            if [ "$p" = "linux/amd64" ]; then ro="$AMD64_RUNS_ON"; else ro="$ARM_RUNS_ON"; fi
+            legs="$(jq -c --arg p "$p" --arg ro "$ro" '. + [{platform: $p, arch: ($p | split("/") | .[1:] | join("-")), runs_on: $ro}]' <<< "$legs")"
+          done
+          [ "$(jq length <<< "$legs")" -gt 0 ] || { echo "::error::No platforms"; exit 1; }
+          echo "matrix=$legs" >> "$GITHUB_OUTPUT"
+          jq . <<< "$legs"
+
+      - name: Log in to the Container registry
+        uses: docker/login-action@465a07811f14bebb1938fbed4728c6a1ff8901fc # v2.2.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.GHCR_USERNAME || github.actor }}
+          password: ${{ secrets.GHCR_PAT || github.token }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      # Same rule as the single-job build (see docker-publish).
+      - name: Refuse to overwrite a version built from another commit
+        id: guard
+        if: steps.ver.outputs.version != ''
+        run: |
+          set -euo pipefail
+          REF="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.ver.outputs.version }}"
+          if ! JSON="$(docker buildx imagetools inspect "$REF" --format '{{json .Image}}' 2>/dev/null)"; then
+            echo "$REF does not exist yet."
+            exit 0
+          fi
+          REV="$(printf '%s' "$JSON" | jq -r '[.. | objects | .Labels? // empty | .["org.opencontainers.image.revision"]? // empty] | first // ""')"
+          if [ -z "$REV" ] || [ "$REV" = "$GITHUB_SHA" ]; then
+            echo "$REF exists from this commit (${REV:-unlabelled}); rebuilding it."
+            exit 0
+          fi
+          CHANGED=""
+          if git fetch -q --no-tags --depth=1 origin "$REV" 2>/dev/null; then
+            CHANGED="$(git diff --name-only "$REV" "$GITHUB_SHA" || echo '<diff failed>')"
+          else
+            CHANGED="<could not fetch $REV>"
+          fi
+          IMAGE_INPUTS="$(printf '%s\n' "$CHANGED" | grep -vE '^(\.github/|docs/|charts/)|\.md$|^$' || true)"
+          if [ -z "$IMAGE_INPUTS" ]; then
+            echo "::notice title=Image reused::$REF was built from ${REV::7}; this commit only changes CI/docs/chart files, so the image is reused and not rebuilt. Bump Chart.yaml version + appVersion to deploy a change."
+            echo "skip_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Files changed since ${REV::7} that can affect the image:"
+          printf '%s\n' "$IMAGE_INPUTS" | head -20
+          echo "::error title=Image version already published::$REF was built from ${REV::7}, not ${GITHUB_SHA::7}. Bump Chart.yaml version + appVersion (next patch above main) so this commit gets its own immutable tag."
+          exit 1
+
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@b2391d37b4157fa4aa2e118d643f417910ff3242 # v3.8.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: |
+            latest=false
+          tags: |
+            type=schedule
+            type=ref,event=branch
+            type=ref,event=tag
+            type=ref,event=pr
+            type=sha,prefix=sha-
+            type=raw,value=${{ steps.ver.outputs.version }},enable=${{ steps.ver.outputs.version != '' }}
+            type=raw,value=latest,enable={{is_default_branch}}
+
+  split-build:
+    needs: split-prepare
+    if: needs.split-prepare.outputs.skip_build != 'true'
+    strategy:
+      fail-fast: true
+      matrix:
+        leg: ${{ fromJSON(needs.split-prepare.outputs.matrix) }}
+    name: build (${{ matrix.leg.platform }})
+    runs-on: ${{ fromJSON(matrix.leg.runs_on) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@a37ce9120846195fa4ece8f58b268e6043cb2f26 # v3.7.0
+
+      - name: Runner architecture matches the leg
+        env:
+          PLATFORM: ${{ matrix.leg.platform }}
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in x86_64) a=linux/amd64 ;; aarch64|arm64) a=linux/arm64 ;; *) a="unknown/$(uname -m)" ;; esac
+          [ "${PLATFORM%/v*}" = "$a" ] || { echo "::error::Leg $PLATFORM is on a $a runner; it would need QEMU. Fix runs_on/amd64_runs_on."; exit 1; }
+
+      - name: Log in to the Container registry
+        uses: docker/login-action@465a07811f14bebb1938fbed4728c6a1ff8901fc # v2.2.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.GHCR_USERNAME || github.actor }}
+          password: ${{ secrets.GHCR_PAT || github.token }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
+
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
+        with:
+          context: .
+          platforms: ${{ matrix.leg.platform }}
+          labels: ${{ needs.split-prepare.outputs.labels }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+          build-args: |
+            NPM_TOKEN=${{ secrets.GHCR_PAT }}
+          secrets: |
+            npmrc=${{ secrets.NPMRC }}
+
+      - name: Record the digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          case "$DIGEST" in sha256:*) ;; *) echo "::error::No digest from the build"; exit 1 ;; esac
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+
+      - name: Upload the digest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: digest-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  split-merge:
+    needs: [split-prepare, split-build]
+    if: ${{ !cancelled() && needs.split-prepare.result == 'success' && (needs.split-build.result == 'success' || needs.split-build.result == 'skipped') }}
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    outputs:
+      digest: ${{ steps.merge.outputs.digest }}
+    steps:
+      - name: Download the digests
+        if: needs.split-prepare.outputs.skip_build != 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digest-${{ github.run_id }}-${{ github.run_attempt }}-*
+          merge-multiple: true
+
+      - name: Log in to the Container registry
+        if: needs.split-prepare.outputs.skip_build != 'true'
+        uses: docker/login-action@465a07811f14bebb1938fbed4728c6a1ff8901fc # v2.2.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.GHCR_USERNAME || github.actor }}
+          password: ${{ secrets.GHCR_PAT || github.token }}
+
+      - name: Set up Docker Buildx
+        if: needs.split-prepare.outputs.skip_build != 'true'
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Create the multi-arch tags
+        id: merge
+        if: needs.split-prepare.outputs.skip_build != 'true'
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          TAGS: ${{ needs.split-prepare.outputs.tags }}
+          SHA_TAG: ${{ needs.split-prepare.outputs.sha_tag }}
+          PLATFORMS: ${{ inputs.platforms }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/digests"
+          sources=()
+          for d in *; do sources+=("$IMAGE@sha256:$d"); done
+          args=()
+          while IFS= read -r t; do [ -n "$t" ] && args+=(-t "$t"); done <<< "$TAGS"
+          [ "${#args[@]}" -gt 0 ] || { echo "::error::No tags"; exit 1; }
+          docker buildx imagetools create "${args[@]}" "${sources[@]}"
+          MANIFEST="$(docker buildx imagetools inspect "$IMAGE:$SHA_TAG" --format '{{json .Manifest}}')"
+          got="$(jq -r '[.manifests[] | .platform | select(.os != "unknown") | "\(.os)/\(.architecture)\(if .variant then "/" + .variant else "" end)"] | sort | join(",")' <<< "$MANIFEST")"
+          want="$(printf '%s' "$PLATFORMS" | tr -d '[:space:]' | tr ',' '\n' | sed '/^$/d' | sort | paste -sd, -)"
+          echo "platforms in $IMAGE:$SHA_TAG: $got"
+          [ "$got" = "$want" ] || { echo "::error::Manifest lists '$got', expected '$want'"; exit 1; }
+          echo "digest=$(jq -r .digest <<< "$MANIFEST")" >> "$GITHUB_OUTPUT"
+
+      - name: Summary
+        run: |
+          {
+            echo "### ${{ env.IMAGE_NAME }} (native multi-arch: ${{ inputs.platforms }})"
+            echo "- version: \`${{ needs.split-prepare.outputs.version || 'none' }}\`"
+            echo "- sha tag: \`${{ needs.split-prepare.outputs.sha_tag }}\`"
+            echo "- digest: \`${{ steps.merge.outputs.digest || 'not rebuilt (existing image reused)' }}\`"
           } >> "$GITHUB_STEP_SUMMARY"

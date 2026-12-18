@@ -86,6 +86,7 @@ Inputs added 2026-11-28 (defaults apply to every caller):
 | Workflow | Input | Default | |
 |---|---|---|---|
 | build-push-docker-image | `chart_path` / `version` | `""` | Push `:<version>`; fails if that tag exists from another commit that changed image inputs (CI/docs/chart/Markdown-only commits reuse the image) |
+| build-push-docker-image | `amd64_runs_on` | `""` | (2026-12-18) Native multi-arch: with e.g. `'"burtson-amd64-runners"'` and `platforms: linux/amd64,linux/arm64`, each platform builds on its own architecture's runner (arm64 on `runs_on`), is pushed by digest, and one manifest list gets every tag; the merge fails unless it lists exactly `platforms`. No QEMU. Empty = the single-job build. |
 | package-push-deploy-helm-chart | `atomic` | `true` | `--atomic`: wait, auto-rollback on a failed rollout |
 | package-push-deploy-helm-chart | `timeout` | `10m` | helm `--timeout` |
 | package-push-deploy-helm-chart | `allow_downgrade` | `false` | Skip (green, warning) when the chart is older than the live release |
